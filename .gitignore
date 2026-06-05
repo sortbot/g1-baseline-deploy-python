@@ -2,3 +2,6 @@
 __pycache__
 data/
 .vscode
+
+# V9 baseline: keep tracked, ignore future runtime noise
+*.bak*
