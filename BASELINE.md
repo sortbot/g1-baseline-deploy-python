@@ -1,5 +1,14 @@
 # G1 V9-LD-StandBase baseline · Python deploy chain
 
+> **V10 active baseline follow-up (2026-06-09):** The active unified dual-chain
+> baseline is `v10-standbase-2026-06-09`; `v9-ld-standbase-2026-06-05` is the rollback
+> baseline. Active `policy/g1/policy.pt` is V10 sha256 `8a37a1a2...`; V9 rollback is
+> `policy/g1/policy_v9_ld_standbase_frozen_20260608.pt` sha256 `6e194635...`.
+> Active `configs/g1.yaml` uses `history_length: 5`, producing a 480D per-term
+> FEATURE-MAJOR observation. This documentation update was committed after the freeze;
+> the published V10 tag remains immutable. V9-specific statements below apply only
+> when replaying the rollback baseline.
+
 This repo is the **Python LeggedDeploy** part of a 3-repo G1 baseline pinned at tag
 `v9-ld-standbase-2026-06-05`. It hosts the V9 active TorchScript policy, the deploy
 runtime, and the V8 frozen backup for rollback.
