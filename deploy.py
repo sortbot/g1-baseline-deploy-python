@@ -164,6 +164,19 @@ class Controller:
         # 上一步动作 (用于构建观测)
         self.action = np.zeros(config.num_actions, dtype=np.float32)     # 29维
 
+        # [DEBUG] 控制环计时探针 (env DEBUG_TIMING=1 开启; 关闭时仅一个布尔判断, 对 V9 零影响)
+        # 用途: 诊断 V10 "Python 转不了身" 是否源于控制环掉频/感知延迟 (静态接口已证一致)
+        self._timing_on = bool(os.environ.get("DEBUG_TIMING"))
+        self._t_last_run = None    # 上次 run() 进入时刻
+        self._t_first_run = None   # 首次 run() 时刻 (算总平均 Hz)
+        self._timing_n = 0         # 已计步数
+        self._loop_dt_sum = 0.0    # 累计循环间隔 (s)
+        self._loop_dt_max = 0.0    # 最大循环间隔 (s)
+        self._infer_ms_sum = 0.0   # 累计推理耗时 (ms)
+        self._infer_ms_max = 0.0   # 最大推理耗时 (ms)
+        self._tick_last = None     # 上一步 low_state.tick
+        self._tick_stale = 0       # tick 未推进的步数 (策略复用了旧 IMU/关节状态的次数)
+
         # ====================================================================
         # 6. 观测向量和历史缓冲区
         # ====================================================================
@@ -428,6 +441,22 @@ class Controller:
         这里的观测组装顺序和缩放因子必须与训练端 velocity_env_cfg.py
         中的 ObservationsCfg 完全一致！
         """
+        # [DEBUG] 控制环计时: 本次 run() 与上次的真实间隔应 ≈ control_dt=0.02s (50Hz)
+        if self._timing_on:
+            _t_now = time.perf_counter()
+            if self._t_last_run is not None:
+                _dt = _t_now - self._t_last_run
+                self._loop_dt_sum += _dt
+                self._loop_dt_max = max(self._loop_dt_max, _dt)
+            else:
+                self._t_first_run = _t_now
+            self._t_last_run = _t_now
+            # lowstate 新鲜度: tick 未推进 = 本步策略复用了上一步的 IMU/关节状态
+            _tick = self.low_state.tick
+            if self._tick_last is not None and _tick == self._tick_last:
+                self._tick_stale += 1
+            self._tick_last = _tick
+
         # ================================================================
         # Step 1: 读取关节状态
         # ================================================================
@@ -514,10 +543,26 @@ class Controller:
         # ================================================================
         # Step 8: 策略推理
         # ================================================================
-        # 将历史观测展平为1D向量，形状: (1, history_length * num_obs)
-        # 对于G1: (1, 1 * 96) = (1, 96)
-        # 对于H1 with history=10: (1, 10 * 66) = (1, 660)
-        obs = self.current_obs_history.reshape(1, -1).astype(np.float32)
+        # 将历史观测展平为1D向量
+        # history_length=1: (1, 96) 单帧，直接 reshape（V9 走此分支，行为不变）
+        # history_length>1: per-term 展平以匹配 IsaacLab。
+        #   IsaacLab 对每个 obs term 各自展平自己的 [H, dim]（oldest-first）再按 term 顺序拼接：
+        #   [ang_vel×H, gravity×H, cmd×H, jpos×H, jvel×H, act×H]
+        #   注意：整帧 reshape(=TIME-MAJOR) 与 .T.reshape(=逐标量) 均错误，会导致 action 发散。
+        #   切片顺序复用 Step 6 (上方) 的 current_obs 装配顺序。
+        if self.config.history_length > 1:
+            h = self.current_obs_history  # (H, 96), oldest-first
+            n = self.config.num_actions   # 29
+            obs = np.concatenate([
+                h[:, 0:3].reshape(-1),                  # ang_vel × H
+                h[:, 3:6].reshape(-1),                  # projected_gravity × H
+                h[:, 6:9].reshape(-1),                  # velocity_commands × H
+                h[:, 9:9 + n].reshape(-1),              # joint_pos_rel × H
+                h[:, 9 + n:9 + 2 * n].reshape(-1),      # joint_vel_rel × H
+                h[:, 9 + 2 * n:9 + 3 * n].reshape(-1),  # last_action × H
+            ]).reshape(1, -1).astype(np.float32)
+        else:
+            obs = self.current_obs_history.reshape(1, -1).astype(np.float32)
 
         # 运行策略推理
         # 输入: 观测向量 (带clip防止异常值)
@@ -527,7 +572,25 @@ class Controller:
         # obs → [Normalizer] → [LSTM/MLP] → action
         #
         # 注意: normalizer 的 mean/std 已经烘焙到 TorchScript 模型中
+        if self._timing_on:
+            _t_infer0 = time.perf_counter()
         self.action = self.policy(torch.from_numpy(obs).clip(-100, 100)).clip(-100, 100).detach().numpy().squeeze()
+        if self._timing_on:
+            _infer_ms = (time.perf_counter() - _t_infer0) * 1000.0
+            self._infer_ms_sum += _infer_ms
+            self._infer_ms_max = max(self._infer_ms_max, _infer_ms)
+            self._timing_n += 1
+            if self._timing_n % 50 == 0:
+                _elapsed = (self._t_last_run - self._t_first_run) if (self._t_first_run and self._t_last_run) else 0.0
+                _hz = self._timing_n / _elapsed if _elapsed > 0 else 0.0
+                _loop_n = max(1, self._timing_n - 1)
+                print(
+                    f"[TIMING] n={self._timing_n} "
+                    f"loop_dt avg={1000.0 * self._loop_dt_sum / _loop_n:.2f}ms max={1000.0 * self._loop_dt_max:.2f}ms "
+                    f"infer avg={self._infer_ms_sum / self._timing_n:.2f}ms max={self._infer_ms_max:.2f}ms "
+                    f"effHz={_hz:.1f} stale_ticks={self._tick_stale}",
+                    flush=True,
+                )
 
         # ================================================================
         # Step 9: 计算目标关节位置并发送指令

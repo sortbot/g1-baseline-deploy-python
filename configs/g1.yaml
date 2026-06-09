@@ -48,6 +48,7 @@ lowstate_topic: "rt/lowstate"
 # TorchScript 格式的策略模型
 # 使用 torch.jit.load() 加载
 # 模型内包含: 神经网络权重 + normalizer的mean/std (如果有)
+# V10 candidate: 480D per-term history 策略 (与 V9 活动 policy.pt 独立, 验收前不提升)
 policy_path: "policy/g1/policy.pt"
 
 # ==============================================================================
@@ -59,7 +60,7 @@ policy_path: "policy/g1/policy.pt"
 #
 # 【重要】必须与训练端一致！
 # 如果训练时用了 LSTM，部署时可能需要不同的处理方式
-history_length: 1
+history_length: 5  # V10: 480D = 96 x 5, per-term FEATURE-MAJOR (见 deploy.py Step 8)
 
 # ==============================================================================
 # 关节到电机索引映射
@@ -181,4 +182,5 @@ num_obs: 96
 # lin_vel_x: 前向速度 (m/s)，负值为后退
 # lin_vel_y: 横向速度 (m/s)，正值为左移
 # ang_vel_z: 旋转速度 (rad/s)，正值为逆时针
-command_range: {lin_vel_x: [-0.4, 0.7], lin_vel_y: [-0.4, 0.4], ang_vel_z: [-1.57, 1.57]}
+# V10 训练命令范围: lin_vel_x [-0.6,1.0], lin_vel_y [-0.5,0.5], ang_vel_z [-0.5,0.5]
+command_range: {lin_vel_x: [-0.6, 1.0], lin_vel_y: [-0.5, 0.5], ang_vel_z: [-0.5, 0.5]}
